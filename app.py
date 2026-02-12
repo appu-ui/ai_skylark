@@ -59,41 +59,33 @@ def fetch_board_items(board_id):
         }
     )
 
-    if response.status_code != 200:
-        st.error("Monday API error")
-        st.stop()
-
     data = response.json()
-
     try:
         return data["data"]["boards"][0]["items_page"]["items"]
     except:
         return []
 
 # ===============================
-# DATA PROCESSING
+# DATA CLEANING
 # ===============================
 
 def normalize_currency(value):
     if not value:
-        return 0.0
+        return 0
     value = re.sub(r"[^\d.]", "", str(value))
     try:
         return float(value)
     except:
-        return 0.0
+        return 0
 
 
 def items_to_df(items):
 
     rows = []
-
     for item in items:
         row = {"name": item["name"]}
-
         for col in item["column_values"]:
             row[col["id"]] = col["text"]
-
         rows.append(row)
 
     return pd.DataFrame(rows)
@@ -103,115 +95,120 @@ def smart_clean_deals(df):
 
     df = df.fillna("")
 
-    # =====================
     # Detect numeric column
-    # =====================
     numeric_candidates = []
-
     for col in df.columns:
-
         sample = df[col].astype(str).head(30)
-
-        numeric_count = sum(
-            bool(re.search(r"\d", val))
-            for val in sample
-        )
-
-        if numeric_count > len(sample) * 0.6:
+        if sum(bool(re.search(r"\d", v)) for v in sample) > len(sample) * 0.6:
             numeric_candidates.append(col)
 
     if numeric_candidates:
-        best_numeric = numeric_candidates[0]
-        df["value_clean"] = df[best_numeric].apply(normalize_currency)
+        df["value_clean"] = df[numeric_candidates[0]].apply(normalize_currency)
     else:
         df["value_clean"] = 0
 
-    # =====================
     # Detect sector column
-    # =====================
     text_candidates = []
-
     for col in df.columns:
-        if any(x in col.lower() for x in ["dropdown", "text", "status"]):
+        if any(x in col.lower() for x in ["status", "dropdown", "text"]):
             text_candidates.append(col)
 
     if text_candidates:
-        best_sector = text_candidates[0]
-        df["sector_clean"] = df[best_sector].str.lower()
+        df["sector_clean"] = df[text_candidates[0]].str.lower()
     else:
-        df["sector_clean"] = ""
+        df["sector_clean"] = "unknown"
 
     return df
 
 # ===============================
-# METRICS
+# INSIGHTS ENGINE
 # ===============================
 
-def pipeline_by_sector(df, sector):
+def generate_insights(df):
 
-    filtered = df[
-        df["sector_clean"].str.contains(
-            sector.lower(),
-            na=False
-        )
-    ]
+    insights = []
 
-    total_value = filtered["value_clean"].sum()
-    count = len(filtered)
+    total_pipeline = df["value_clean"].sum()
+    total_deals = len(df)
 
-    return count, total_value, filtered
+    sector_group = df.groupby("sector_clean")["value_clean"].sum().sort_values(ascending=False)
+
+    if len(sector_group) > 0:
+        top_sector = sector_group.index[0]
+        top_value = sector_group.iloc[0]
+
+        weak_sector = sector_group.index[-1]
+        weak_value = sector_group.iloc[-1]
+
+        insights.append(f"🏆 Strongest Sector: {top_sector.title()} (${top_value:,.0f})")
+        insights.append(f"⚠️ Weakest Sector: {weak_sector.title()} (${weak_value:,.0f})")
+
+    avg_deal = total_pipeline / total_deals if total_deals else 0
+    insights.append(f"📊 Avg Deal Size: ${avg_deal:,.0f}")
+
+    if total_pipeline > 500000:
+        health = "🔥 Very Strong"
+    elif total_pipeline > 200000:
+        health = "✅ Healthy"
+    else:
+        health = "⚠️ Needs Growth"
+
+    insights.append(f"📈 Pipeline Health: {health}")
+
+    return insights
 
 # ===============================
-# LLM INTERPRETER
+# HYBRID CLASSIFIER
 # ===============================
 
 def interpret_query(user_query):
 
+    q = user_query.lower()
+
+    metric_keywords = ["pipeline", "revenue", "deal", "value", "count", "total"]
+    analysis_keywords = ["why", "trend", "compare", "strong", "weak", "summary", "insight", "performance"]
+
+    if any(k in q for k in analysis_keywords):
+        return {"type": "analysis_query"}
+
+    if any(k in q for k in metric_keywords):
+        return {"type": "metric_query"}
+
+    return {"type": "general_question"}
+
+# ===============================
+# LLM ANALYSIS
+# ===============================
+
+def llm_analysis_answer(question, df):
+
+    sample = df.head(40).to_json(orient="records")
+
     prompt = f"""
-Extract structured business query data.
+You are a business analyst.
 
-Return STRICT JSON only:
+Question:
+{question}
 
-{{
-"sector": "",
-"metric": "",
-"timeframe": ""
-}}
+Deals Sample:
+{sample}
 
-metric values:
-pipeline
-revenue
-deals_count
-
-If user asks overall company pipeline → sector = "overall"
-
-Query: {user_query}
+Give professional business insight.
 """
 
     response = groq_client.chat.completions.create(
         model="llama-3.3-70b-versatile",
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0
+        messages=[{"role": "user", "content": prompt}]
     )
 
     return response.choices[0].message.content
-
-
-def parse_llm_json(text):
-
-    try:
-        start = text.find("{")
-        end = text.rfind("}") + 1
-        return json.loads(text[start:end])
-    except:
-        return {}
 
 # ===============================
 # STREAMLIT UI
 # ===============================
 
 st.set_page_config(page_title="Skylark BI Agent", layout="wide")
-st.title("📊 Skylark Drones — BI Agent")
+st.title("📊 Skylark BI Agent — With Insights")
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -220,7 +217,7 @@ for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
 
-user_input = st.chat_input("Ask a business question...")
+user_input = st.chat_input("Ask business question...")
 
 # ===============================
 # MAIN LOGIC
@@ -228,78 +225,63 @@ user_input = st.chat_input("Ask a business question...")
 
 if user_input:
 
-    st.session_state.messages.append({
-        "role": "user",
-        "content": user_input
-    })
+    st.session_state.messages.append({"role": "user", "content": user_input})
 
-    with st.chat_message("user"):
-        st.markdown(user_input)
+    items = fetch_board_items(DEALS_BOARD_ID)
+    df = items_to_df(items)
+    df = smart_clean_deals(df)
 
-    with st.spinner("Analyzing live Monday data..."):
+    parsed = interpret_query(user_input)
+    qtype = parsed.get("type")
 
-        items = fetch_board_items(DEALS_BOARD_ID)
-        deals_df = items_to_df(items)
-        deals_df = smart_clean_deals(deals_df)
+    # ================= METRIC =================
+    if qtype == "metric_query":
 
-        raw_llm = interpret_query(user_input)
-        parsed = parse_llm_json(raw_llm)
+        total = df["value_clean"].sum()
+        deals = len(df)
 
-        sector = parsed.get("sector", "")
-        metric = parsed.get("metric", "pipeline")
+        insights = generate_insights(df)
 
-        # =====================
-        # OVERALL PIPELINE
-        # =====================
-        if sector.lower() == "overall" or sector == "":
-
-            total = deals_df["value_clean"].sum()
-            count = len(deals_df)
-
-            response_text = f"""
+        response_text = f"""
 ### 📊 Overall Pipeline
 
-**Pipeline Value:**  
-➡️ ${total:,.2f}
-
-**Deals:** {count}
-"""
-
-            st.dataframe(deals_df.head(20))
-
-        # =====================
-        # SECTOR PIPELINE
-        # =====================
-        else:
-
-            count, total, filtered = pipeline_by_sector(deals_df, sector)
-
-            if metric == "deals_count":
-                display_val = count
-                label = "Deals Count"
-            else:
-                display_val = f"${total:,.2f}"
-                label = "Pipeline Value"
-
-            response_text = f"""
-### 📊 {sector.title()} Sector
-
-**{label}:**  
-➡️ {display_val}
-
-**Deals:** {count}
+💰 Pipeline Value: ${total:,.2f}  
+🤝 Deals: {deals}
 
 ---
 
-💡 {"Strong pipeline." if total > 100000 else "Needs pipeline growth."}
+### 🧠 Auto Insights
+{chr(10).join(insights)}
 """
 
-            st.dataframe(filtered.head(20))
+        st.dataframe(df.head(20))
 
-    st.session_state.messages.append({
-        "role": "assistant",
-        "content": response_text
-    })
+    # ================= ANALYSIS =================
+    elif qtype == "analysis_query":
+
+        answer = llm_analysis_answer(user_input, df)
+        insights = generate_insights(df)
+
+        response_text = f"""
+{answer}
+
+---
+
+### 🧠 Supporting Insights
+{chr(10).join(insights)}
+"""
+
+    # ================= GENERAL =================
+    else:
+
+        response = groq_client.chat.completions.create(
+            model="llama-3.3-70b-versatile",
+            messages=[{"role": "user", "content": user_input}]
+        )
+
+        response_text = response.choices[0].message.content
+
+    st.session_state.messages.append({"role": "assistant", "content": response_text})
 
     with st.chat_message("assistant"):
         st.markdown(response_text)
