@@ -182,26 +182,115 @@ def interpret_query(user_query):
 
 def llm_analysis_answer(question, df):
 
-    sample = df.head(40).to_json(orient="records")
+    # ===============================
+    # SAFE GUARDS
+    # ===============================
+
+    if df.empty:
+        return "No data available to analyze."
+
+    # ===============================
+    # REAL AGGREGATED METRICS
+    # ===============================
+
+    total_pipeline = float(df["value_clean"].sum())
+    total_deals = int(len(df))
+
+    avg_deal = total_pipeline / total_deals if total_deals else 0
+
+    median_deal = float(df["value_clean"].median())
+
+    max_deal = float(df["value_clean"].max())
+    min_deal = float(df["value_clean"].min())
+
+    # ===============================
+    # SECTOR DISTRIBUTION
+    # ===============================
+
+    sector_summary = (
+        df.groupby("sector_clean")["value_clean"]
+        .agg(["sum", "count", "mean"])
+        .sort_values("sum", ascending=False)
+        .reset_index()
+    )
+
+    top_sectors = sector_summary.head(5).to_dict(orient="records")
+
+    # ===============================
+    # TOP DEALS
+    # ===============================
+
+    top_deals = (
+        df.sort_values("value_clean", ascending=False)
+        [["name", "sector_clean", "value_clean"]]
+        .head(5)
+        .to_dict(orient="records")
+    )
+
+    # ===============================
+    # RISK SIGNALS
+    # ===============================
+
+    risk_flags = []
+
+    if avg_deal < 20000:
+        risk_flags.append("Low average deal size — pipeline quality risk")
+
+    if sector_summary.shape[0] <= 2:
+        risk_flags.append("Sector concentration risk")
+
+    if max_deal > total_pipeline * 0.4:
+        risk_flags.append("Over dependence on single large deal")
+
+    # ===============================
+    # LLM PROMPT — ENTERPRISE LEVEL
+    # ===============================
 
     prompt = f"""
-You are a business analyst.
+You are a Senior Business Intelligence Analyst.
 
-Question:
+Your job is to produce executive-level insights.
+
+================ BUSINESS QUESTION ================
 {question}
 
-Deals Sample:
-{sample}
+================ COMPANY METRICS ================
+Total Pipeline Value: {total_pipeline}
+Total Deals: {total_deals}
+Average Deal Size: {avg_deal}
+Median Deal Size: {median_deal}
+Largest Deal: {max_deal}
+Smallest Deal: {min_deal}
 
-Give professional business insight.
+================ TOP SECTOR PERFORMANCE ================
+{json.dumps(top_sectors, indent=2)}
+
+================ TOP DEALS ================
+{json.dumps(top_deals, indent=2)}
+
+================ RISK FLAGS ================
+{risk_flags if risk_flags else "No major risk detected"}
+
+================ INSTRUCTIONS ================
+Give response in this format:
+
+1. Executive Summary
+2. Key Strengths
+3. Risks / Concerns
+4. Opportunities
+5. Recommended Action
+
+Be data driven. Do not hallucinate numbers.
 """
 
     response = groq_client.chat.completions.create(
         model="llama-3.3-70b-versatile",
-        messages=[{"role": "user", "content": prompt}]
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0.2
     )
 
     return response.choices[0].message.content
+
 
 # ===============================
 # STREAMLIT UI
